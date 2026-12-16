@@ -2747,7 +2747,8 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
     }
     else if (
         input.testOptions->commandOptions.containsKey("additional-search-path-order") ||
-        input.testOptions->commandOptions.containsKey("workspace-search-toggle"))
+        input.testOptions->commandOptions.containsKey("workspace-search-toggle") ||
+        input.testOptions->commandOptions.containsKey("null-config-response"))
     {
         auto fixtureDir = Path::getParentDirectory(fullPath);
         wsFolder.name = "workspace";
@@ -2784,10 +2785,15 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
     {
         return TestResult::Fail;
     }
-    if (SLANG_FAILED(connection->waitForResult(-1)))
+    // All tests share one server, so calls it sent during an earlier test, such as refresh
+    // requests after a configuration change, can precede the response to `initialize`.
+    do
     {
-        return TestResult::Fail;
-    }
+        if (SLANG_FAILED(connection->waitForResult(-1)))
+        {
+            return TestResult::Fail;
+        }
+    } while (connection->getMessageType() == JSONRPCMessageType::Call);
 
     LanguageServerProtocol::InitializeResult initResult;
     if (SLANG_FAILED(connection->getMessage(&initResult)))
@@ -2795,8 +2801,6 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
         return TestResult::Fail;
     }
 
-    // Configuration changes ask the client to refresh semantic tokens and inlay hints. Drain
-    // those requests before reading the response to a subsequent completion request.
     auto sendConfig = [&](const char* key, JSONValue value) -> SlangResult
     {
         auto container = connection->getContainer();
@@ -2808,13 +2812,6 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
         SLANG_RETURN_ON_FAIL(connection->sendCall(
             LanguageServerProtocol::DidChangeConfigurationParams::methodName,
             &configParams));
-
-        for (Index i = 0; i < 2; ++i)
-        {
-            SLANG_RETURN_ON_FAIL(connection->waitForResult(-1));
-            JSONRPCCall refreshCall;
-            SLANG_RETURN_ON_FAIL(connection->getRPC(&refreshCall));
-        }
         return SLANG_OK;
     };
 
@@ -2828,6 +2825,45 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
         JSONValue pathValue = container->createString(additionalPath.getUnownedSlice());
         JSONValue pathsValue = container->createArray(&pathValue, 1);
         if (SLANG_FAILED(sendConfig("slang.additionalSearchPaths", pathsValue)))
+            return TestResult::Fail;
+    }
+
+    // An editor without a schema for the `slang.*` settings, such as Zed, answers the server's
+    // `workspace/configuration` request with `null` for every setting the user has not set, which
+    // is how LSP says that the client cannot provide a value.
+    auto answerConfigRequestWithNulls = [&]() -> SlangResult
+    {
+        while (true)
+        {
+            SLANG_RETURN_ON_FAIL(connection->waitForResult(-1));
+            if (connection->getMessageType() != JSONRPCMessageType::Call)
+                continue;
+            JSONRPCCall call;
+            SLANG_RETURN_ON_FAIL(connection->getRPC(&call));
+            if (call.method != LanguageServerProtocol::ConfigurationParams::methodName)
+                continue;
+            LanguageServerProtocol::ConfigurationParams configParams;
+            SLANG_RETURN_ON_FAIL(
+                connection->toNativeArgsOrSendError(call.params, &configParams, call.id));
+            if (configParams.items.getCount() == 0)
+                return SLANG_FAIL;
+
+            List<JSONValue> nulls;
+            for (Index i = 0; i < configParams.items.getCount(); ++i)
+                nulls.add(JSONValue::makeNull());
+            JSONResultResponse response;
+            response.id = call.id;
+            response.result =
+                connection->getContainer()->createArray(nulls.getBuffer(), nulls.getCount());
+            return connection->sendRPC(&response);
+        }
+    };
+
+    if (input.testOptions->commandOptions.containsKey("null-config-response"))
+    {
+        // The server requests its configuration once the client reports `initialized`.
+        if (SLANG_FAILED(connection->sendCall(UnownedStringSlice("initialized"))) ||
+            SLANG_FAILED(answerConfigRequestWithNulls()))
             return TestResult::Fail;
     }
 
@@ -2865,8 +2901,10 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
                     if (SLANG_FAILED(connection->getMessage(&arg)))
                         return SLANG_FAIL;
                     diagnostics.add(arg);
-                    goto repeat;
                 }
+                // A call from the server, such as a `workspace/semanticTokens/refresh` request
+                // after a configuration change, is never the response being waited for.
+                goto repeat;
             }
             return SLANG_OK;
     };
@@ -2939,6 +2977,44 @@ TestResult runLanguageServerTest(TestContext* context, TestInput& input)
                     JSONValue::makeBool(false))))
                 return TestResult::Fail;
             actualOutputSB << "--------\nsearchInAllWorkspaceDirectories: false\n";
+        }
+        else if (line.startsWith("NULL_CONFIG_RESPONSE"))
+        {
+            // A `null` settings payload makes the server pull its configuration again.
+            LanguageServerProtocol::DidChangeConfigurationParams configParams;
+            configParams.settings = JSONValue::makeNull();
+            if (SLANG_FAILED(connection->sendCall(
+                    LanguageServerProtocol::DidChangeConfigurationParams::methodName,
+                    &configParams)) ||
+                SLANG_FAILED(answerConfigRequestWithNulls()))
+                return TestResult::Fail;
+            actualOutputSB << "--------\nnull configuration response\n";
+        }
+        else if (line.startsWith("RANGE_FORMAT"))
+        {
+            // The server answers `null` while `slang.format.enableFormatOnType` is off. Any list of
+            // edits means that formatting ran, including the empty list that results when no
+            // clang-format executable is installed; anything else, such as an error, is not.
+            LanguageServerProtocol::DocumentRangeFormattingParams params;
+            params.textDocument.uri = openDocParams.textDocument.uri;
+            params.range.start.line = 0;
+            params.range.start.character = 0;
+            params.range.end.line = int(lines.getCount() - 1);
+            params.range.end.character = 0;
+            if (SLANG_FAILED(connection->sendCall(
+                    LanguageServerProtocol::DocumentRangeFormattingParams::methodName,
+                    &params,
+                    JSONValue::makeInt(callId++))))
+            {
+                return TestResult::Fail;
+            }
+            if (SLANG_FAILED(waitForNonDiagnosticResponse()))
+                return TestResult::Fail;
+            JSONResultResponse resultResponse;
+            const bool formatted = SLANG_SUCCEEDED(connection->getRPC(&resultResponse)) &&
+                                   resultResponse.result.getKind() == JSONValue::Kind::Array;
+            actualOutputSB << "--------\nrange formatting: " << (formatted ? "enabled" : "off")
+                           << "\n";
         }
         else if (line.startsWith("SIGNATURE:"))
         {
