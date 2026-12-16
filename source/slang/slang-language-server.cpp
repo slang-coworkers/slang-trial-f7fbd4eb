@@ -2354,6 +2354,26 @@ void sendRefreshRequests(JSONRPCConnection* connection)
     connection->sendCall(UnownedStringSlice("workspace/inlayHint/refresh"), JSONValue::makeInt(0));
 }
 
+// Convert the client setting `value` into `out`, or store `defaultValue` when `value` is `null`.
+// A client answers `workspace/configuration` with `null` for each setting it cannot provide; Zed,
+// for example, does so for every `slang.*` setting the user has not set. That `null` asks for the
+// server's default, but converting it directly yields `false` or an empty string, which would turn
+// off a default-on setting such as `slang.searchInAllWorkspaceDirectories`.
+template<typename T>
+static SlangResult convertSettingOrDefault(
+    JSONToNativeConverter& converter,
+    const JSONValue& value,
+    const T& defaultValue,
+    T* out)
+{
+    if (value.getKind() == JSONValue::Kind::Null)
+    {
+        *out = defaultValue;
+        return SLANG_OK;
+    }
+    return converter.convert(value, out);
+}
+
 void LanguageServer::updatePredefinedMacros(const JSONValue& macros)
 {
     if (macros.isValid())
@@ -2395,7 +2415,11 @@ void LanguageServer::updateSearchInWorkspace(const JSONValue& value)
         auto container = m_connection->getContainer();
         JSONToNativeConverter converter(container, &m_typeMap, m_connection->getSink());
         bool searchPaths;
-        if (SLANG_SUCCEEDED(converter.convert(value, &searchPaths)))
+        if (SLANG_SUCCEEDED(convertSettingOrDefault(
+                converter,
+                value,
+                Workspace::kDefaultSearchInWorkspace,
+                &searchPaths)))
         {
             if (m_core.m_workspace->updateSearchInWorkspace(searchPaths))
             {
@@ -2440,24 +2464,45 @@ void LanguageServer::updateFormattingOptions(
 {
     auto container = m_connection->getContainer();
     JSONToNativeConverter converter(container, &m_typeMap, m_connection->getSink());
+    const FormatOptions defaultOptions;
     if (enableFormatOnType.isValid())
-        converter.convert(enableFormatOnType, &m_core.m_formatOptions.enableFormatOnType);
+        convertSettingOrDefault(
+            converter,
+            enableFormatOnType,
+            defaultOptions.enableFormatOnType,
+            &m_core.m_formatOptions.enableFormatOnType);
     if (clangFormatLoc.isValid())
-        converter.convert(clangFormatLoc, &m_core.m_formatOptions.clangFormatLocation);
+        convertSettingOrDefault(
+            converter,
+            clangFormatLoc,
+            defaultOptions.clangFormatLocation,
+            &m_core.m_formatOptions.clangFormatLocation);
     if (clangFormatStyle.isValid())
-        converter.convert(clangFormatStyle, &m_core.m_formatOptions.style);
+        convertSettingOrDefault(
+            converter,
+            clangFormatStyle,
+            defaultOptions.style,
+            &m_core.m_formatOptions.style);
     if (clangFormatFallbackStyle.isValid())
-        converter.convert(clangFormatFallbackStyle, &m_core.m_formatOptions.fallbackStyle);
+        convertSettingOrDefault(
+            converter,
+            clangFormatFallbackStyle,
+            defaultOptions.fallbackStyle,
+            &m_core.m_formatOptions.fallbackStyle);
     if (allowLineBreakOnType.isValid())
-        converter.convert(
+        convertSettingOrDefault(
+            converter,
             allowLineBreakOnType,
+            defaultOptions.allowLineBreakInOnTypeFormatting,
             &m_core.m_formatOptions.allowLineBreakInOnTypeFormatting);
     if (allowLineBreakInRange.isValid())
-        converter.convert(
+        convertSettingOrDefault(
+            converter,
             allowLineBreakInRange,
+            defaultOptions.allowLineBreakInRangeFormatting,
             &m_core.m_formatOptions.allowLineBreakInRangeFormatting);
     if (m_core.m_formatOptions.style.getLength() == 0)
-        m_core.m_formatOptions.style = Slang::FormatOptions().style;
+        m_core.m_formatOptions.style = defaultOptions.style;
 }
 
 void LanguageServer::updateInlayHintOptions(
